@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   build:
@@ -94,3 +95,20 @@ jobs:
           path: |
             src/target/aarch64-linux-android/release/skyward
           if-no-files-found: error
+
+      - name: 🧹 清理旧的工作流运行记录
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 只删已完成的，保留最新一条；正在跑的不动。删 run 会连带删它的 artifact，
+          # 所以留一条是为了还能取上一版产物回退。要留更多，把 .[1:] 改成 .[N:].
+          runs=$(gh run list --workflow="harness.yml" --limit=100 \
+                   --json databaseId,status \
+                   --jq '[.[] | select(.status == "completed") | .databaseId] | .[1:][]')
+          n=0
+          for id in $runs; do
+            if gh run delete "$id" >/dev/null 2>&1; then n=$((n+1)); fi
+          done
+          echo "deleted $n completed run(s), kept the newest"
