@@ -1,0 +1,91 @@
+name: verify
+
+# 只验证补丁本身：能不能打上、能不能编译、核心逻辑测试过不过。
+# 不产出镜像，因此不需要 DEPOT_URL / DEPOT_TOKEN。出镜像仍用 build.yml（需要 depot）。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: '上游 tag，例如 v0.5.0'
+        required: true
+        default: 'v0.5.0'
+      patch:
+        description: '要验证的快照补丁路径'
+        required: true
+        default: 'patches/skyward-17series-v0.5.50.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 与 aarch64 目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 取上游源码并打补丁
+        run: |
+          set -euxo pipefail
+          URL="https://codeload.github.com/kirklin/skyward/tar.gz/refs/tags/${{ inputs.upstream }}"
+          curl -fL --retry 5 --retry-delay 3 -o upstream.tar.gz "$URL"
+          mkdir -p src
+          tar xzf upstream.tar.gz -C src --strip-components=1
+          cd src
+          git init -q
+          git apply --whitespace=nowarn --verbose "../${{ inputs.patch }}"
+          if find . -name '*.rej' | grep -q .; then
+            echo "::error::补丁有冲突"
+            find . -name '*.rej' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+          echo "补丁打上了"
+
+      - name: 宿主逻辑测试（判据、擦除范围、界面文案）
+        run: |
+          set -euxo pipefail
+          cd src
+          cargo test -p skyward-crypto --lib -- --nocapture
+          cargo test -p skyward --lib -- --nocapture
+
+      - name: Android NDK
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/ndk.zip" \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: 交叉编译 recovery 二进制
+        run: |
+          set -euxo pipefail
+          NDK="$ANDROID_NDK_HOME"
+          SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          BUILTINS=$(dirname "$(find "$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang" \
+            -name 'libclang_rt.builtins-aarch64-android.a' | head -1)")
+          printf '#!/bin/sh\nexec "%s" --target=aarch64-linux-android30 --sysroot="%s" -rtlib=compiler-rt -L"%s" "$@"\n' \
+            "$CLANG" "$SYSROOT" "$BUILTINS" > /tmp/cc-aarch64.sh
+          chmod +x /tmp/cc-aarch64.sh
+          export CC_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export CXX_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export AR_aarch64_linux_android=ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/tmp/cc-aarch64.sh
+          export SKYWARD_RELEASE="${{ inputs.upstream }}"
+          cd src
+          cargo build --release -p skyward --target aarch64-linux-android
+          ls -l target/aarch64-linux-android/release/skyward
+          file target/aarch64-linux-android/release/skyward
+
+      - name: 留存二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-aarch64-${{ inputs.upstream }}
+          path: src/target/aarch64-linux-android/release/skyward
+          if-no-files-found: error
