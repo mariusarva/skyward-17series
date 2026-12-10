@@ -1,0 +1,96 @@
+name: harness
+
+# 用重建的两个缺失模块，把 patches/ 里的快照补丁编译成 aarch64-linux-android 二进制。
+# 用途：证明补丁与重建模块能编译、判据能过类型检查；产物是「上游 + 已应用改动」的混合体，
+# 不等同官方发布版。不需要 DEPOT_URL。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: '上游 tag'
+        required: true
+        default: 'v0.5.0'
+      patch:
+        description: '快照补丁'
+        required: true
+        default: 'patches/skyward-17series-v0.5.50.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 与 aarch64 目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 取上游并打补丁（容忍 reject，并报数）
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o upstream.tar.gz \
+            "https://codeload.github.com/kirklin/skyward/tar.gz/refs/tags/${{ inputs.upstream }}"
+          mkdir -p src
+          tar xzf upstream.tar.gz -C src --strip-components=1
+          cd src
+          patch -p1 --forward < "../${{ inputs.patch }}" || true
+          count=$(find . -name '*.rej' | wc -l)
+          echo "rejected files: $count"
+          find . -name '*.rej' -printf '%p\n' | sort | head -50
+          echo "REJECTS=$count" >> "$GITHUB_ENV"
+
+      - name: 放入重建的两个模块
+        run: |
+          set -euxo pipefail
+          cp harness/blobs.rs src/crates/skyward-crypto/src/blobs.rs
+          cp harness/crypto_note.rs src/crates/skyward/src/crypto_note.rs
+          ls -l src/crates/skyward-crypto/src/blobs.rs src/crates/skyward/src/crypto_note.rs
+
+      - name: 宿主可编部分自检（crypto 逻辑测试）
+        run: |
+          set -euxo pipefail
+          cd src
+          cargo test -p skyward-crypto --lib 2>&1 | tail -20
+
+      - name: Android NDK
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/ndk.zip" \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: 交叉编译 skyward
+        run: |
+          set -euxo pipefail
+          NDK="$ANDROID_NDK_HOME"
+          SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          BUILTINS=$(dirname "$(find "$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang" \
+            -name 'libclang_rt.builtins-aarch64-android.a' | head -1)")
+          printf '#!/bin/sh\nexec "%s" --target=aarch64-linux-android30 --sysroot="%s" -rtlib=compiler-rt -L"%s" "$@"\n' \
+            "$CLANG" "$SYSROOT" "$BUILTINS" > /tmp/cc-aarch64.sh
+          chmod +x /tmp/cc-aarch64.sh
+          export CC_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export CXX_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export AR_aarch64_linux_android=ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/tmp/cc-aarch64.sh
+          export SKYWARD_RELEASE=0.5.50
+          cd src
+          cargo build --release -p skyward --target aarch64-linux-android 2>&1 | tail -60
+          ls -l target/aarch64-linux-android/release/skyward
+          file target/aarch64-linux-android/release/skyward
+
+      - name: 留存二进制与 reject 清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-${{ inputs.upstream }}
+          path: |
+            src/target/aarch64-linux-android/release/skyward
+          if-no-files-found: error
