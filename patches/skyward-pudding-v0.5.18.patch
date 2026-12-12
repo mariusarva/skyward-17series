@@ -56351,18 +56351,137 @@ index 0000000..5cb738a
 +]
 \ No newline at end of file
 diff --git a/devices/nuwa.toml b/devices/nuwa.toml
-index 54af094..9e3b466 100644
+index 54af094..fa0a10e 100644
 --- a/devices/nuwa.toml
 +++ b/devices/nuwa.toml
-@@ -123,7 +123,7 @@ modules = ["qca_cld3_kiwi_v2"]
+@@ -22,6 +22,16 @@ sources = ["vendor_boot", "vendor_dlkm", "vendor"]
+ # modules.load lists, as on the 13 Ultra.
+ load = ["fts_touch_spi"]
+ 
++# 固件镜像所在的 modem 分区：安全世界的程序（keymint 的 TA）由 qseecomd 从
++# /vendor/firmware_mnt/image 加载，原厂 recovery 不挂它。
++[firmware]
++partition = "modem"
++
++# persist 由安全世界通过 qseecomd 注册的监听写入，其中就有不能回滚的密钥要用的
++# 文件（本机 /mnt/vendor/persist/keytemp/keyinfo.txt、tee_priv_key）。
++[partitions]
++mounted = ["persist"]
++
+ # What /odm/etc/init/vendor.xiaomi.hw.touchfeature@1.0-service.rc hands to
+ # the system user on boot, which has the same chown and chmod lines as the
+ # 13 Ultra's: the touch layer's own nodes, its switches and the driver's
+@@ -88,6 +98,8 @@ paths = [
+ # their highest clock and voltage even while idle, and the phone slowly
+ # heats up. It runs before the touch programs, which need none of it.
+ [[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
+ path = "/vendor/bin/sh"
+ args = ["/vendor/bin/init.kernel.post_boot.sh"]
+ libraries = ["/system/lib64", "/vendor/lib64"]
+@@ -99,17 +111,83 @@ groups = ["root", "system", "wakelock", "graphics"]
+ # turns them into touches on the fts input device; touchsensor tells water,
+ # gloves and screen protectors apart with the models in /odm/firmware.
+ [[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
+ path = "/odm/bin/touch_report"
+ user = "system"
+ groups = ["system", "uhid", "input"]
+ capabilities = ["SYS_NICE"]
+ 
+ [[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
+ path = "/odm/bin/touchsensor"
+ libraries = ["/odm/lib64", "/system/lib64"]
+ user = "system"
+ groups = ["system", "uhid", "input"]
+ 
++# 解密 data 要的厂商服务。本机（nuwa / OS4.0.5.0.XPCCNXM）核对过：
++# /vendor/bin/qseecomd、/vendor/bin/hw/android.hardware.security.keymint-service-qti、
++# /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti、
++# /system_ext/bin/hwservicemanager、/vendor/bin/hw/android.hardware.boot@1.2-service
++# 全部存在；gatekeeper 是旧的 HIDL 1.0 那一类，所以要先起 hwservicemanager。
++
++# 安全世界回连 Android 走这个守护进程注册的监听，没有它密钥服务一把钥匙都用不了。
++[[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
++path = "/vendor/bin/qseecomd"
++libraries = ["/system/lib64", "/vendor/lib64"]
++ready_property = "vendor.sys.listeners.registered"
++user = "root"
++groups = ["root", "drmrpc"]
++
++# 密钥服务：硬件包起来的密钥只有它能用。同一个程序还提供远程证明、安全时钟与
++# 共享密钥，手机把它们描述成另外三条服务。
++[[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
++path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
++libraries = ["/system/lib64", "/vendor/lib64"]
++ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
++registers = [
++    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
++    "android.hardware.security.secureclock.ISecureClock/default",
++    "android.hardware.security.sharedsecret.ISharedSecret/default",
++]
++user = "system"
++groups = ["system", "drmrpc"]
++
++# 旧式硬件服务的目录。recovery 自己不带，用装机系统里的那个程序跑在装机系统的库上。
++[[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
++path = "/mnt/system_ext/bin/hwservicemanager"
++libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "/mnt/system_ext/lib64"]
++ready_property = "hwservicemanager.ready"
++user = "system"
++groups = ["system", "readproc"]
++
++# 凭据服务：由安全世界校验锁屏密码，也是唯一能给出密钥服务要的那张凭据的东西。
++[[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
++path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
++libraries = ["/system/lib64", "/vendor/lib64"]
++ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
++user = "system"
++groups = ["system"]
++
++# 启动控制，报出 bootloader 下次启动哪个槽位并切换它，写 bootloader 读的地方。
++[[service]]
++# 一个程序没起来只是它那个功能缺席，不该拖死整条恢复（services.rs 的 optional）
++optional = true
++path = "/vendor/bin/hw/android.hardware.boot@1.2-service"
++libraries = ["/system/lib64", "/vendor/lib64"]
++ready_hardware_service = "android.hardware.boot@1.2::IBootControl/default"
++user = "root"
++groups = ["root"]
++
+ # WLAN: the same converged node in the device tree as the 13 Ultra's, which
+ # names no one chip. The phone's own modules.load lists qca_cld3_kiwi,
+ # qca_cld3_kiwi_v2 and qca_cld3_qca6490 and blocks none of them; the 13
+@@ -123,11 +201,15 @@ modules = ["qca_cld3_kiwi_v2"]
  writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
  firmware = [
      { name = "wlan/qca_cld/kiwi_v2/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/kiwi_v2/WCNSS_qcom_cfg.ini" },
 -    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", partition = "persist", path = "kiwi_v2/wlan_mac.bin" },
-+    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", partition = "persist", path = "kiwi_v2/wlan_mac.bin", optional = true },
++    # persist 已经由 [partitions] 挂在 /mnt/vendor/persist，直接从这里读：让
++    # skyward 自己去挂会撞上「已经挂过」，mount 返回 EBUSY，WLAN 整条起不来。
++    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", path = "/mnt/vendor/persist/kiwi_v2/wlan_mac.bin" },
  ]
  interface = "wlan0"
  supplicant = "/vendor/bin/hw/wpa_supplicant"
+-libraries = ["/vendor/lib64", "/system/lib64"]
++# wpa_supplicant 跑在 recovery 自己的库上，厂商分区的那份排在后面：厂商分区
++# 带着最底层那几个库的自己一份，程序加载了它就不被 recovery 的服务目录认了。
++libraries = ["/system/lib64", "/vendor/lib64"]
+ service = "android.hardware.wifi.supplicant.ISupplicant/default"
+ probe = "http://connect.rom.miui.com/generate_204"
+ 
 diff --git a/devices/onyx.toml b/devices/onyx.toml
 new file mode 100644
 index 0000000..8c232d5
